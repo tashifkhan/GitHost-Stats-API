@@ -6,28 +6,36 @@ from dataclasses import dataclass
 from core.cache import command
 from core.config import settings
 
-# KEYS: backoff, counter, violations. ARGV: limit, window, backoff base, backoff max.
-# Returns {allowed, ttl, remaining}. Mirrors the old multi-call flow in one
-# round trip, so a slow store costs at most one bounded call per check.
+# KEYS: backoff, counter and violations for each dimension, in order.
+# ARGV: window, backoff base, backoff max, then one limit per dimension.
+# Returns {allowed, seconds to wait, dimension index}. A blocked dimension
+# stops the script, so later buckets are never charged for a refused request.
 RATE_SCRIPT = """
-local backoff = redis.call('TTL', KEYS[1])
-if backoff > 0 then return {0, backoff, 0} end
-local limit = tonumber(ARGV[1])
-local count = redis.call('INCR', KEYS[2])
-if count == 1 or redis.call('TTL', KEYS[2]) < 0 then
-  redis.call('EXPIRE', KEYS[2], ARGV[2])
+local window, base, cap = tonumber(ARGV[1]), tonumber(ARGV[2]), tonumber(ARGV[3])
+local marks = {}
+for i = 1, #KEYS, 3 do marks[#marks+1] = KEYS[i] end
+marks = redis.call('MGET', unpack(marks))
+for i = 1, #KEYS / 3 do
+ local backoff, counter, strikes = KEYS[i*3-2], KEYS[i*3-1], KEYS[i*3]
+ if marks[i] then
+  local wait = redis.call('TTL', backoff)
+  if wait > 0 then return {0, wait, i-1} end
+ end
+ local count = redis.call('INCR', counter)
+ if count == 1 then
+  redis.call('EXPIRE', counter, window)
+  redis.call('DEL', strikes)
+ end
+ if count > tonumber(ARGV[3+i]) then
+  if redis.call('TTL', counter) < 0 then redis.call('EXPIRE', counter, window) end
+  local violations = redis.call('INCR', strikes)
+  redis.call('EXPIRE', strikes, cap)
+  local delay = math.max(1, math.floor(math.min(base * 2^math.min(violations-1, 20), cap)))
+  redis.call('SET', backoff, '1', 'EX', delay)
+  return {0, delay, i-1}
+ end
 end
-local ttl = redis.call('TTL', KEYS[2])
-if count <= limit then
-  redis.call('DEL', KEYS[3])
-  return {1, ttl, limit - count}
-end
-local violations = redis.call('INCR', KEYS[3])
-redis.call('EXPIRE', KEYS[3], ARGV[4])
-local delay = math.floor(math.min(tonumber(ARGV[3]) * 2 ^ math.min(violations - 1, 20), tonumber(ARGV[4])))
-if delay < 1 then delay = 1 end
-redis.call('SET', KEYS[1], '1', 'EX', delay)
-return {0, delay, 0}
+return {1, 0, 0}
 """
 
 
@@ -41,20 +49,23 @@ class RateLimitResult:
     reset_at: int | None = None
 
 
-async def check_rate_limit(key: str, limit: int, window_seconds: int, label: str) -> RateLimitResult:
+async def check_rate_limits(dimensions, window_seconds):
+    """Check every (key, limit, label) in one store call, in order.
+
+    A missing, slow or unexpected reply allows the request.
+    """
+    keys = [prefix + key for key, _, _ in dimensions for prefix in ("backoff:", "rl:", "violations:")]
     result = await command(
-        "eval", RATE_SCRIPT, 3, "backoff:" + key, "rl:" + key, "violations:" + key,
-        limit, window_seconds,
+        "eval", RATE_SCRIPT, len(keys), *keys, window_seconds,
         settings.rate_limit_backoff_base_seconds, settings.rate_limit_backoff_max_seconds,
+        *(limit for _, limit, _ in dimensions),
     )
     try:
-        allowed, ttl, remaining = (int(value) for value in result)
+        allowed, wait, index = (int(value) for value in result)
     except (TypeError, ValueError):
-        # Store down, slow, or unexpected reply: fail open.
         return RateLimitResult(allowed=True)
-    now = int(time.time())
     if allowed:
-        return RateLimitResult(True, 0, label, limit, max(remaining, 0), now + max(ttl, 0))
-    retry_after = max(1, ttl)
-    return RateLimitResult(False, retry_after, label, limit, 0, now + retry_after)
-
+        return RateLimitResult(allowed=True)
+    _, limit, label = dimensions[index]
+    wait = max(1, wait)
+    return RateLimitResult(False, wait, label, limit, 0, int(time.time()) + wait)
