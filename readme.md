@@ -14,6 +14,22 @@ cp .env.example .env   # optional: tokens, registry, redis
 uv run uvicorn main:app --reload --port 8008
 ```
 
+## Docs pages
+
+The service serves these pages on a running server:
+
+- `/`: endpoints, parameters, example responses, the README card, rate limits and caching
+- `/playground`: run any endpoint in the browser
+- `/docs`, `/redoc` and `/openapi.json`: generated from the code, and marked `noindex`
+- `/robots.txt`, `/sitemap.xml` and `/llms.txt`: for crawlers and language models
+
+Set `SITE_ORIGIN` to the public address, such as `https://stats.example.com`. Canonical
+links, the sitemap and link previews need it. On Vercel the service falls back to
+`VERCEL_PROJECT_PRODUCTION_URL`. Without either, it leaves those out.
+
+Edit the text in `routes/docs.py`. `routes/docs_shared.py`, `routes/docs_assets.py` and
+`tests/test_docs_seo.py` are byte-identical in every stats API repository.
+
 ## Endpoints
 
 | Section | Path | Notes |
