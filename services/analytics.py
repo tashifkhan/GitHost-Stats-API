@@ -84,14 +84,16 @@ class AnalyticsService:
         *,
         deep: bool = False,
         extra_emails: set[str] | None = None,
+        native: bool = True,
     ) -> tuple[Heatmap, dict]:
         """Full-history calendar plus facts needed by other sections.
 
         Decision rule: ``view=all`` serves the synthesized calendar whenever
         manifest data exists (or a deep walk was asked for); everything else
-        comes from the native endpoint.
+        comes from the native endpoint. Pass ``native=False`` when only the
+        facts are needed.
         """
-        native_entries = await self.get_native_heatmap(username)
+        native_entries = await self.get_native_heatmap(username) if native else []
 
         ran_walk = False
         walk_result: dict | None = None
@@ -156,7 +158,6 @@ class AnalyticsService:
         extra_emails: set[str] | None = None,
         exclude: list[str] | None = None,
     ) -> Stats:
-        user = await self.get_user(username)
         repos_raw = await self.get_repos(username)
         repos_model = mappers.repos_from_list(repos_raw)
         languages = await mappers.languages_from_repos(
@@ -165,7 +166,9 @@ class AnalyticsService:
         if exclude:
             lowered = {e.lower() for e in exclude}
             languages = {k: v for k, v in languages.items() if k.lower() not in lowered}
-        calendar, facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
+        _, facts = await self._full_calendar(
+            username, deep=deep, extra_emails=extra_emails, native=False
+        )
         return mappers.stats_from(facts.get("total_commits") or 0, languages)
 
     async def get_summary(
@@ -175,8 +178,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Summary:
-        user = await self.get_user(username)
-        repos_raw = await self.get_repos(username)
+        user, repos_raw = await asyncio.gather(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         stats = mappers.stats_from(facts.get("total_commits") or 0, {})
@@ -189,8 +191,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Badges:
-        user = await self.get_user(username)
-        repos_raw = await self.get_repos(username)
+        user, repos_raw = await asyncio.gather(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, _facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         return mappers.derive_badges(
