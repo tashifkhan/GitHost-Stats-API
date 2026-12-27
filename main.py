@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from core.config import settings
 from core.middleware import CacheRateLimitMiddleware
 from core.runtime import RequestBudgetMiddleware
+from routes.docs_shared import add_docs_headers
 from services.client import UpstreamError
 from services.registry import parse_instances
 
@@ -72,6 +73,7 @@ async def healthz():
 
 from routes.docs import router as docs_router
 
+add_docs_headers(app)
 app.include_router(docs_router)
 
 from routes.canonical import router as canonical_router
