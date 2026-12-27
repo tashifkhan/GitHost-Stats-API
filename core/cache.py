@@ -7,6 +7,7 @@ fails open to None, so a stalled store cannot eat the function's lifetime.
 import asyncio
 import json
 import weakref
+import zlib
 from base64 import b64decode, b64encode
 from typing import Any
 
@@ -53,6 +54,7 @@ class UpstashRestRedis:
     async def incr(self, key): return int(await self._command("INCR", key) or 0)
     async def expire(self, key, ttl): return await self._command("EXPIRE", key, ttl)
     async def delete(self, key): return await self._command("DEL", key)
+    async def mget(self, keys): return await self._command("MGET", *keys)
     async def eval(self, script, numkeys, *args): return await self._command("EVAL", script, numkeys, *args)
     async def hset(self, key, field, value): return await self._command("HSET", key, field, value)
     async def hdel(self, key, *fields): return await self._command("HDEL", key, *fields) if fields else 0
@@ -103,6 +105,21 @@ async def command(name, *args):
         return None
 
 
+async def get_json_many(keys):
+    """Read several JSON objects with one MGET. Anything else is a miss."""
+    values = await command("mget", keys)
+    if not isinstance(values, list) or len(values) != len(keys):
+        return [None] * len(keys)
+    result = []
+    for value in values:
+        try:
+            payload = json.loads(value) if isinstance(value, (str, bytes)) else value
+        except (ValueError, TypeError):
+            payload = None
+        result.append(payload if isinstance(payload, dict) else None)
+    return result
+
+
 async def get_json(key):
     value = await command("get", key)
     try:
@@ -118,6 +135,8 @@ async def set_json(key, value, ttl_seconds):
 
 
 async def delete_key(key): return await command("delete", key)
-def encode_body(body): return b64encode(body).decode("ascii")
-def decode_body(body): return b64decode(body.encode("ascii"))
+# Level 1 costs no more time than base64 alone and stores a heatmap in a tenth
+# of the space. Changing this format needs a new version in the cache key.
+def encode_body(body): return b64encode(zlib.compress(body, 1)).decode("ascii")
+def decode_body(body): return zlib.decompress(b64decode(body))
 

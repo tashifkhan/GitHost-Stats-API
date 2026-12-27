@@ -18,8 +18,8 @@ async def test_repo_routes_resume_partial_results_before_caching(monkeypatch, ur
     cached = {}
     calls = []
 
-    async def get_cache(key):
-        return cached.get(key)
+    async def get_cache(keys):
+        return [cached.get(key) for key in keys]
 
     async def set_cache(key, value, ttl):
         cached[key] = value
@@ -47,9 +47,9 @@ async def test_repo_routes_resume_partial_results_before_caching(monkeypatch, ur
     app.dependency_overrides[canonical._ctx_prefixed] = lambda: ctx
     app.add_middleware(middleware.CacheRateLimitMiddleware)
     monkeypatch.setattr(middleware, "redis_enabled", lambda: True)
-    monkeypatch.setattr(middleware, "get_json", get_cache)
+    monkeypatch.setattr(middleware, "get_json_many", get_cache)
     monkeypatch.setattr(middleware, "set_json", set_cache)
-    monkeypatch.setattr(middleware, "check_rate_limit", allowed)
+    monkeypatch.setattr(middleware, "check_rate_limits", allowed)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="https://api.test") as client:
         partial = await client.get(url)
         assert partial.status_code == 200
