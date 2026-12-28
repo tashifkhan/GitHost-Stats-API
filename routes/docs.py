@@ -5,6 +5,7 @@ Only values that differ per service belong here. Rendering and routes live in
 """
 
 from html import escape
+from urllib.parse import quote
 
 from core.config import settings
 from routes.docs_shared import (
@@ -14,6 +15,7 @@ from routes.docs_shared import (
     Section,
     Site,
     build_docs_router,
+    code_ticks,
     heatmap_params,
     origin_from_env,
     svg_params,
@@ -21,7 +23,10 @@ from routes.docs_shared import (
 from services.registry import parse_instances
 from services.stats_svg import SVG_CACHE_SECONDS
 
-DEEP = Param("deep", "boolean", "Pass `true` to rebuild the full history from commits.")
+DEEP = Param("deep", "boolean", "`true` rebuilds the full history from commits.", default=False)
+
+# Accounts with public data, used in samples when their host is registered.
+SAMPLE_USERS = {"https://git.taf.sh": "taf", "https://codeberg.org": "earl-warren"}
 
 _BRANCH = (
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"'
@@ -38,28 +43,69 @@ _FAVICON = (
 )
 
 
+def _sample() -> tuple[str, str]:
+    """(username, query) for a host this deployment accepts."""
+    targets = list(parse_instances().values())
+    for target in targets:
+        if target.base_url in SAMPLE_USERS:
+            return SAMPLE_USERS[target.base_url], f"host={quote(target.key)}"
+    if targets:
+        return "your-username", f"host={quote(targets[0].key)}"
+    if settings.allow_custom_base:
+        return SAMPLE_USERS["https://codeberg.org"], "base_url=https://codeberg.org"
+    return "your-username", ""
+
+
+def _host_params() -> tuple[Param, ...]:
+    keys = ", ".join(f"`{key}`" for key in parse_instances())
+    return (
+        Param("host", "string", f"Key or hostname of a registered host. Keys: {keys or 'none'}."),
+        Param(
+            "base_url",
+            "string",
+            "Address of any other Forgejo or Gitea server, such as `https://git.example.com`. HTTPS on port 443 only."
+            if settings.allow_custom_base
+            else "Turned off on this deployment. A request that uses it returns 403.",
+        ),
+        Param("emails", "string", "Comma-separated extra addresses, to count commits made with them."),
+    )
+
+
+def _host_rules() -> list[str]:
+    """Plain-text rules for the page and llms.txt."""
+    key = next(iter(parse_instances()), None)
+    rules = ["Every request must choose a host. A path with only a username returns 400."]
+    if key:
+        rules.append(f"For a registered host, add its key or hostname, such as `?host={key}`.")
+    if settings.allow_custom_base:
+        rules.append(
+            "For any other server, add its address, such as `?base_url=https://git.example.com`. "
+            "The service accepts HTTPS only, refuses private addresses and checks every redirect again."
+        )
+    else:
+        rules.append("This deployment accepts registered hosts only. A request with `base_url` returns 403.")
+    if key:
+        rules.append(f"In a README, put the key in the path instead, as in `/f/{key}/{{username}}/stats/svg`.")
+    return rules
+
+
 def _hosts_html() -> str:
     rows = "".join(
         f'<tr><td><code>{escape(t.key)}</code></td><td><a class="link" href="{escape(t.base_url)}">{escape(t.base_url)}</a></td>'
         f"<td>{'token configured' if t.token else 'anonymous'}</td></tr>"
         for t in parse_instances().values()
     )
-    custom = (
-        "<p>For any other server, pass its address as <code class=\"ic\">base_url</code>, for example "
-        '<code class="ic">?base_url=https://git.example.com</code>. The service accepts HTTPS only, refuses private '
-        "addresses and checks every redirect again.</p>"
-        if settings.allow_custom_base
-        else "<p>This deployment accepts only the hosts in the table.</p>"
-    )
-    return (
-        "<p>Every request must name a host. Use a key or hostname from this table as <code class=\"ic\">host</code>. "
-        "A request without a host returns an error.</p>"
+    table = (
         '<table class="ptable"><thead><tr><th scope="col">Key</th><th scope="col">Address</th>'
         f'<th scope="col">Access</th></tr></thead><tbody>{rows}</tbody></table>'
-        f"{custom}"
-        "<p>In a README, put a host key in the path instead, as in <code class=\"ic\">/f/codeberg/{username}/stats/svg</code>. "
-        "Add <code class=\"ic\">emails</code> with a comma-separated list to count commits made with other addresses.</p>"
     )
+    first, *rest = [f"<p>{code_ticks(rule)}</p>" for rule in _host_rules()]
+    return first + (table if rows else "") + "".join(rest)
+
+
+def _hosts_text() -> str:
+    hosts = [f"- `{t.key}`: {t.base_url}" for t in parse_instances().values()]
+    return "\n".join([" ".join(_host_rules()), *(["", "Registered hosts:", "", *hosts] if hosts else [])])
 
 
 _DEEP_HTML = (
@@ -76,12 +122,18 @@ def _playground_fields() -> str:
         f'<option value="{escape(t.key)}">{escape(t.key)}: {escape(t.base_url.removeprefix("https://"))}</option>'
         for t in parse_instances().values()
     )
+    custom_option = custom_field = ""
+    if settings.allow_custom_base:
+        custom_option = '<option value="custom">Other address</option>'
+        custom_field = (
+            '<div class="pg-target" id="pg-bu-wrap" hidden><label for="pg-baseurl">Address</label>'
+            '<input id="pg-baseurl" type="text" placeholder="https://git.example.com"/></div>'
+        )
     return (
         '<div class="pg-targets">'
         '<div class="pg-target"><label for="pg-host">Host</label><select id="pg-host">'
-        f'<option value="" disabled selected>Select a host</option>{options}<option value="custom">Other address</option></select></div>'
-        '<div class="pg-target" id="pg-bu-wrap" hidden><label for="pg-baseurl">Address</label>'
-        '<input id="pg-baseurl" type="text" placeholder="https://git.example.com"/></div>'
+        f'<option value="" disabled selected>Select a host</option>{options}{custom_option}</select></div>'
+        f"{custom_field}"
         '<div class="pg-target"><label for="pg-emails">Extra commit emails</label>'
         '<input id="pg-emails" type="text" placeholder="you@example.com"/></div></div>'
     )
@@ -255,125 +307,146 @@ EXAMPLES = {
     },
 }
 
-SITE = Site(
-    key="githost",
-    name="GitHost",
-    accent="#fb923c",
-    origin=origin_from_env(),
-    repo="tashifkhan/GitHost-Stats-API",
-    param="username",
-    handle="username",
-    sample="taf",
-    sample_query="host=git.taf.sh",
-    title="GitHost Stats API: Forgejo, Gitea and Codeberg stats",
-    description=(
-        "REST API for user stats on Forgejo, Gitea, Codeberg or any Gitea-compatible host. Get "
-        "commits, languages, repos and heatmaps as JSON, or an SVG README card."
-    ),
-    lede=(
-        "Look up a user on Codeberg, gitea.com or your own Forgejo or Gitea server. You get commits, "
-        "languages, repositories, contributors, organizations and a contribution heatmap."
-    ),
-    about=(
-        "The service calls the public Gitea-compatible API of the host you name. A server that runs "
-        "Forgejo or Gitea and answers over HTTPS works without any setup."
-    ),
-    quickstart="/{username}/profile",
-    platform_owner="Forgejo, Gitea or Codeberg",
-    card_shows="total commits, stars, current and longest streak, and top languages",
-    exclude_what="languages",
-    examples_date="26 December 2026",
-    limits=Limits(
-        ip_requests=settings.rate_limit_ip_requests,
-        handle_requests=settings.rate_limit_handle_requests,
-        window_seconds=settings.rate_limit_window_seconds,
-        unknown_ttl=settings.invalid_user_cache_ttl_seconds,
-        unknown_ip_requests=settings.invalid_rate_limit_ip_requests,
-        unknown_handle_requests=settings.invalid_rate_limit_handle_requests,
-        unknown_window_seconds=settings.invalid_rate_limit_window_seconds,
-        backoff_base=settings.rate_limit_backoff_base_seconds,
-        backoff_max=settings.rate_limit_backoff_max_seconds,
-        store_ttl=settings.cache_ttl_seconds,
-        svg_store_ttl=SVG_CACHE_SECONDS,
-    ),
-    envelope_note=(
-        "`instance` is the host key or hostname, and `software` names the server and its version. "
-        "`platform` is `forgejo` or `gitea`."
-    ),
-    sections=(
-        Section("hosts", "Choose a host", "Choose a Forgejo, Gitea or Codeberg host", _hosts_html(), after="quickstart"),
-        Section("full-history", "Full history", "Get more than a year of history", _DEEP_HTML, after="endpoints"),
-    ),
-    playground_fields=_playground_fields(),
-    analytics=False,
-    logo_html=_BRANCH,
-    favicon_svg=_FAVICON,
-    endpoints=(
-        Endpoint(
-            "/{username}",
-            "Summary",
-            (
-                "Commits, as `totalSolved`, active days, repositories, stars, forks and followers in "
-                "one response."
-            ),
-            query=(DEEP,),
-            example=EXAMPLES["/{username}"],
-        ),
-        Endpoint(
-            "/{username}/profile",
-            "Profile",
-            "Display name, avatar, location, bio and websites.",
-            example=EXAMPLES["/{username}/profile"],
-        ),
-        Endpoint(
-            "/{username}/stats",
-            "Commits and languages",
-            "Total commits and bytes per language across the user's repositories.",
-            query=(Param("exclude", "string", "Comma-separated languages to leave out."), DEEP),
-            example=EXAMPLES["/{username}/stats"],
-        ),
-        Endpoint(
-            "/{username}/stats/svg",
-            "SVG stats card",
-            "Commits, stars, streaks and top languages drawn as an image for a README.",
-            query=(*svg_params("languages"), DEEP),
-        ),
-        Endpoint(
-            "/{username}/heatmap",
-            "Contribution heatmap",
-            (
-                "Contributions per day with a level from 0 to 4, streaks, active days and yearly "
-                "totals."
-            ),
-            query=(*heatmap_params(), DEEP),
-            example=EXAMPLES["/{username}/heatmap"],
-        ),
-        Endpoint(
-            "/{username}/badges",
-            "Achievements",
-            "Achievements this service works out from streaks, stars and repositories.",
-            query=(DEEP,),
-            example=EXAMPLES["/{username}/badges"],
-        ),
-        Endpoint(
-            "/{username}/repos",
-            "Repositories",
-            (
-                "Repositories with stars, forks, language and the top ten contributors, including "
-                "co-authors."
-            ),
-            example=EXAMPLES["/{username}/repos"],
-        ),
-        Endpoint(
-            "/{username}/orgs",
-            "Organizations",
-            (
-                "Organizations the user belongs to. `restricted` is true when the host hides them "
-                "without a token."
-            ),
-            example=EXAMPLES["/{username}/orgs"],
-        ),
-    ),
-)
 
+def build_site() -> Site:
+    sample, sample_query = _sample()
+    return Site(
+        key="githost",
+        name="GitHost",
+        accent="#fb923c",
+        origin=origin_from_env(),
+        repo="tashifkhan/GitHost-Stats-API",
+        param="username",
+        handle="username",
+        sample=sample,
+        sample_query=sample_query,
+        title="GitHost Stats API: Forgejo, Gitea and Codeberg stats",
+        description=(
+            "REST API for user stats on Forgejo, Gitea, Codeberg or any Gitea-compatible host. Get "
+            "commits, languages, repos and heatmaps as JSON, or an SVG README card."
+        )
+        if settings.allow_custom_base
+        else (
+            "REST API for user stats on Forgejo and Gitea servers. Get commits, languages, repos and "
+            "heatmaps as JSON, or an SVG README card."
+        ),
+        lede=(
+            "Look up a user on Codeberg, gitea.com or your own Forgejo or Gitea server. You get commits, "
+            "languages, repositories, contributors, organizations and a contribution heatmap."
+        )
+        if settings.allow_custom_base
+        else (
+            "Look up a user on a registered Forgejo or Gitea server. You get commits, languages, "
+            "repositories, contributors, organizations and a contribution heatmap."
+        ),
+        about=(
+            "The service calls the public Gitea-compatible API of the host you choose. A public server "
+            "that runs Forgejo or Gitea and answers over HTTPS needs no setup."
+        )
+        if settings.allow_custom_base
+        else (
+            "The service calls the public Gitea-compatible API of the host you choose. This deployment "
+            "accepts only the hosts listed below."
+        ),
+        quickstart="/{username}/profile",
+        platform_owner="Forgejo, Gitea or Codeberg",
+        card_shows="total commits, stars, current and longest streak, and top languages",
+        exclude_what="languages",
+        examples_date="26 December 2026",
+        limits=Limits(
+            ip_requests=settings.rate_limit_ip_requests,
+            handle_requests=settings.rate_limit_handle_requests,
+            window_seconds=settings.rate_limit_window_seconds,
+            unknown_ttl=settings.invalid_user_cache_ttl_seconds,
+            unknown_ip_requests=settings.invalid_rate_limit_ip_requests,
+            unknown_handle_requests=settings.invalid_rate_limit_handle_requests,
+            unknown_window_seconds=settings.invalid_rate_limit_window_seconds,
+            backoff_base=settings.rate_limit_backoff_base_seconds,
+            backoff_max=settings.rate_limit_backoff_max_seconds,
+            store_ttl=settings.cache_ttl_seconds,
+            svg_store_ttl=SVG_CACHE_SECONDS,
+        ),
+        envelope_note=(
+            "`instance` is the host key or hostname, and `software` names the server and its version. "
+            "`platform` is `forgejo` or `gitea`."
+        ),
+        sections=(
+            Section("hosts", "Choose a host", "Choose a Forgejo, Gitea or Codeberg host", _hosts_html(), after="quickstart", llms=_hosts_text()),
+            Section("full-history", "Full history", "Get more than a year of history", _DEEP_HTML, after="endpoints"),
+        ),
+        playground_fields=_playground_fields(),
+        analytics=False,
+        common_query=_host_params(),
+        logo_html=_BRANCH,
+        favicon_svg=_FAVICON,
+        endpoints=(
+            Endpoint(
+                "/{username}",
+                "Summary",
+                (
+                    "Commits, as `totalSolved`, active days, repositories, stars, forks and followers in "
+                    "one response."
+                ),
+                query=(DEEP,),
+                example=EXAMPLES["/{username}"],
+            ),
+            Endpoint(
+                "/{username}/profile",
+                "Profile",
+                "Display name, avatar, location, bio and websites.",
+                example=EXAMPLES["/{username}/profile"],
+            ),
+            Endpoint(
+                "/{username}/stats",
+                "Commits and languages",
+                "Total commits and bytes per language across the user's repositories.",
+                query=(Param("exclude", "string", "Comma-separated languages to leave out."), DEEP),
+                example=EXAMPLES["/{username}/stats"],
+            ),
+            Endpoint(
+                "/{username}/stats/svg",
+                "SVG stats card",
+                "Commits, stars, streaks and top languages drawn as an image for a README.",
+                query=(*svg_params("languages"), DEEP),
+            ),
+            Endpoint(
+                "/{username}/heatmap",
+                "Contribution heatmap",
+                (
+                    "Contributions per day with a level from 0 to 4, streaks, active days and yearly "
+                    "totals."
+                ),
+                query=(*heatmap_params(1970, 2100), DEEP),
+                example=EXAMPLES["/{username}/heatmap"],
+            ),
+            Endpoint(
+                "/{username}/badges",
+                "Achievements",
+                "Achievements this service works out from streaks, stars and repositories.",
+                query=(DEEP,),
+                example=EXAMPLES["/{username}/badges"],
+            ),
+            Endpoint(
+                "/{username}/repos",
+                "Repositories",
+                (
+                    "Repositories with stars, forks, language and the top ten contributors, including "
+                    "co-authors."
+                ),
+                example=EXAMPLES["/{username}/repos"],
+            ),
+            Endpoint(
+                "/{username}/orgs",
+                "Organizations",
+                (
+                    "Organizations the user belongs to. `restricted` is true when the host hides them "
+                    "without a token."
+                ),
+                example=EXAMPLES["/{username}/orgs"],
+            ),
+        ),
+    )
+
+
+SITE = build_site()
 router = build_docs_router(SITE)
