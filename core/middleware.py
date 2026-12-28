@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 from collections.abc import Callable
+from urllib.parse import urlencode
 
 from fastapi import Request
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -38,7 +39,7 @@ def _handle_from_path(path: str) -> str | None:
         return None
     if segments[0] == "f":
         segments = segments[2:]
-    elif len(segments) == 1 and path in SKIP_PATHS:
+    elif len(segments) == 1 and (path in SKIP_PATHS or path in SERVED_FILES):
         return None
     if not segments:
         return None
@@ -49,8 +50,18 @@ def _handle_from_path(path: str) -> str | None:
 
 
 def _query_string(request: Request) -> str:
-    pairs = sorted(request.query_params.multi_items())
-    return "&".join(f"{key}={value}" for key, value in pairs)
+    # Every parameter is a single value, and FastAPI reads the last one.
+    return urlencode(sorted(dict(request.query_params).items()))
+
+
+def _target_id(request: Request) -> str:
+    """The host a request asks for. A user can be missing on one and real on another."""
+    segments = [part for part in request.url.path.split("/") if part]
+    if segments[0] == "f":
+        target = ["host", segments[1]]
+    else:
+        target = ["query", request.query_params.get("host"), request.query_params.get("base_url")]
+    return hashlib.sha256(json.dumps(target).encode()).hexdigest()[:16]
 
 
 def _cache_key(platform: str, request: Request) -> str:
@@ -106,13 +117,18 @@ def _ttl_from_cache_control(headers: dict, default: int) -> int:
     return default
 
 
-# A single segment like /ads.txt or /.env is a crawler or scanner, not a handle.
-# ".js" is left out because some platforms allow a handle that ends that way.
-ASSET_SUFFIXES = (
-    ".txt", ".xml", ".php", ".html", ".htm", ".json", ".map", ".env", ".css",
-    ".png", ".ico", ".jpg", ".jpeg", ".svg", ".webp", ".woff", ".woff2", ".webmanifest",
-)
-ASSET_NAMES = frozenset({"sw.js", "service-worker.js", "app.js", "main.js"})
+# Root files crawlers and scanners ask for. Matched by exact name, because many
+# platforms allow handles with a dot, such as "al.cash" or even "alex.png".
+CRAWLER_FILES = frozenset({
+    "ads.txt", "app-ads.txt", "humans.txt", "security.txt", "llms-full.txt",
+    "manifest.json", "manifest.webmanifest", "site.webmanifest", "browserconfig.xml",
+    "crossdomain.xml", "sitemap_index.xml", "sitemap-index.xml", "sitemap.xml.gz",
+    "favicon.png", "apple-touch-icon.png", "apple-touch-icon-precomposed.png",
+    "index.html", "index.htm", "index.php", "wp-login.php", "wp-config.php", "wp-cron.php",
+    "xmlrpc.php", "info.php", "phpinfo.php", "sw.js", "service-worker.js",
+    "package.json", "composer.json", "config.json",
+})
+HANDLES_MAY_HAVE_DOTS = True
 # Root files the app has routes for. Add a file here when you add its route.
 SERVED_FILES = frozenset({
     "/robots.txt", "/sitemap.xml", "/llms.txt", "/favicon.ico", "/favicon.svg", "/og.png", "/openapi.json",
@@ -126,7 +142,9 @@ def _is_missing_asset(request: Request) -> bool:
     name = path.strip("/").lower()
     if not name or "/" in name or path in SERVED_FILES:
         return False
-    return name.startswith(".") or name in ASSET_NAMES or name.endswith(ASSET_SUFFIXES)
+    if name.startswith(".") or name in CRAWLER_FILES:
+        return True
+    return "." in name and not HANDLES_MAY_HAVE_DOTS
 
 
 def _missing_asset_response() -> JSONResponse:
@@ -156,7 +174,7 @@ class CacheRateLimitMiddleware(BaseHTTPMiddleware):
         # A cache hit stays free: badges embedded in READMEs arrive from a small
         # pool of shared proxy addresses.
         key = _cache_key(self.platform, request)
-        invalid_key = f"invalid:{self.platform}:{handle}"
+        invalid_key = f"invalid:v2:{self.platform}:{_target_id(request)}:{handle}"
         cached, invalid_cached = await get_json_many([key, invalid_key])
         if cached is not None:
             headers = dict(cached.get("headers") or {})

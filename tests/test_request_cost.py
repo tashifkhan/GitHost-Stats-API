@@ -2,6 +2,7 @@
 
 import asyncio
 
+import fakeredis
 import pytest
 from fastapi import APIRouter, FastAPI, HTTPException
 from fastapi.testclient import TestClient
@@ -101,13 +102,25 @@ def test_crawler_files_never_reach_the_username_route(store, path):
     assert served == [] and store.calls == []
 
 
-def test_a_served_file_and_a_dotted_handle_still_work(store):
+def test_a_served_file_skips_the_store(store):
     served = []
     with TestClient(_app(served)) as client:
         assert client.get("/robots.txt").json() == {"real": True}
-        assert client.get("/al.ice/profile").headers["x-cache"] == "MISS"
-        assert client.get("/al.ice/profile").headers["x-cache"] == "HIT"
-    assert served == ["al.ice"]
+    assert served == [] and store.calls == []
+
+
+@pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
+def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
+    served = []
+    with TestClient(_app(served)) as client:
+        summary = client.get(f"/{handle}")
+        if not middleware.HANDLES_MAY_HAVE_DOTS:
+            assert summary.status_code == 404 and served == []
+            return
+        assert summary.headers["x-cache"] == "MISS"
+        assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
+        assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
+    assert served == [handle, handle]
 
 
 def test_store_calls_per_hit_and_miss(store, monkeypatch):
@@ -123,13 +136,16 @@ def test_store_calls_per_hit_and_miss(store, monkeypatch):
         assert store.names() == ["mget"]
 
 
-def test_response_is_sent_before_the_store_write(store):
+def test_response_is_sent_before_the_store_write_finishes_in_time(store):
     events = []
     write = store.setex
 
     async def slow_write(key, ttl, value):
-        events.append("write")
-        return await write(key, ttl, value)
+        events.append("write started")
+        await asyncio.sleep(0.02)
+        await write(key, ttl, value)
+        events.append("write finished")
+        return True
 
     store.setex = slow_write
 
@@ -146,9 +162,11 @@ def test_response_is_sent_before_the_store_write(store):
             "query_string": b"", "headers": [], "client": ("1.2.3.4", 1), "server": ("test", 80),
             "scheme": "http", "http_version": "1.1", "root_path": "",
         }, receive, send)
+        events.append("app returned")
 
     asyncio.run(call())
-    assert events[-1] == "write" and "sent" in events
+    # Vercel may freeze the instance once the app returns.
+    assert events == ["sent", "write started", "write finished", "app returned"]
 
 
 def test_stalled_deferred_write_is_bounded(monkeypatch):
@@ -171,3 +189,82 @@ def test_stored_bodies_are_compressed_and_round_trip():
     stored = cache.encode_body(body)
     assert cache.decode_body(stored) == body
     assert len(stored) < len(body) / 10
+
+
+def _real_store(monkeypatch):
+    """A Redis that runs the Lua scripts."""
+    redis = fakeredis.FakeAsyncRedis(decode_responses=True)
+    monkeypatch.setattr(cache, "get_redis", lambda: redis)
+    if hasattr(cache, "_oracle_url"):
+        monkeypatch.setattr(cache, "_oracle_url", lambda: None)
+    return redis
+
+
+def test_rate_limit_script_on_redis(monkeypatch):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
+
+    async def run():
+        redis = _real_store(monkeypatch)
+
+        async def check():
+            result = await rate_limit.check_rate_limits([("ip:x", 3, "ip"), ("handle:y", 2, "handle")], 60)
+            return result.allowed, result.limited_by, result.limit
+
+        assert await check() == (True, None, None)
+        assert await check() == (True, None, None)
+        assert 0 < await redis.ttl("rl:ip:x") <= 60
+        assert await check() == (False, "handle", 2)
+        # The handle backoff answers without charging the handle again.
+        assert await check() == (False, "ip", 3)
+        assert await redis.get("rl:handle:y") == "3"
+        # A blocked IP charges nothing.
+        assert await check() == (False, "ip", 3)
+        assert await redis.get("rl:ip:x") == "4"
+        first = await redis.ttl("backoff:ip:x")
+        await redis.delete("backoff:ip:x")
+        assert await check() == (False, "ip", 3)
+        assert await redis.ttl("backoff:ip:x") > first
+        # A new window clears the strikes.
+        await redis.delete("backoff:ip:x", "rl:ip:x", "backoff:handle:y", "rl:handle:y")
+        assert await check() == (True, None, None)
+        assert await redis.get("violations:ip:x") is None
+
+    asyncio.run(run())
+
+
+def _host_app(served):
+    app = FastAPI()
+
+    @app.get("/f/{host}/{username}/profile")
+    @app.get("/{username}/profile")
+    async def profile(username: str, host: str):
+        served.append(host)
+        if host == "missing":
+            raise HTTPException(404, "User not found")
+        return {"status": "success", "host": host}
+
+    app.add_middleware(middleware.CacheRateLimitMiddleware)
+    app.add_middleware(Budget)
+    return app
+
+
+def test_unknown_on_one_host_is_not_unknown_on_another(store):
+    served = []
+    with TestClient(_host_app(served)) as client:
+        assert client.get("/alice/profile?host=missing").status_code == 404
+        assert client.get("/alice/profile?host=missing").headers["x-cache"] == "NEGATIVE-HIT"
+        assert client.get("/alice/profile?host=ok").status_code == 200
+        assert client.get("/f/missing/alice/profile").status_code == 404
+        assert client.get("/f/ok/alice/profile").status_code == 200
+
+
+def test_repeated_params_use_the_value_the_route_reads(store):
+    with TestClient(_host_app([])) as client:
+        assert client.get("/alice/profile?host=a&host=b").json()["host"] == "b"
+        assert client.get("/alice/profile?host=b&host=a").json()["host"] == "a"
+        assert client.get("/alice/profile?host=b").headers["x-cache"] == "HIT"
+        # An encoded separator is part of the value, not a second parameter.
+        assert client.get("/alice/profile?host=b%26x%3D1").json()["host"] == "b&x=1"
