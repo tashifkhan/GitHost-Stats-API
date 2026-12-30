@@ -1,6 +1,7 @@
 """The docs offer only the hosts that this deployment accepts."""
 
 import pytest
+from docs_playground import needs_node, play
 
 from core.config import settings
 from routes import docs
@@ -20,7 +21,7 @@ def configure(monkeypatch):
 
 def test_custom_hosts_enabled(configure):
     site, landing, playground, llms = configure("codeberg=https://codeberg.org", True)
-    assert 'value="custom"' in playground and 'id="pg-baseurl"' in playground
+    assert "data-custom-host" in playground.split("<script>")[0] and 'id="pg-baseurl"' in playground
     assert "?base_url=https://git.example.com" in landing
     assert "?base_url=https://git.example.com" in llms
     assert site.sample_path("/{username}") == "/earl-warren?host=codeberg"
@@ -56,3 +57,12 @@ def test_llms_explains_how_to_choose_a_host(configure):
     llms = configure("taf=https://git.taf.sh", True)[3]
     assert "A path with only a username returns 400." in llms
     assert "`?host=taf`" in llms and "- `taf`: https://git.taf.sh" in llms
+
+
+@needs_node
+def test_a_host_named_custom_is_not_the_address_option(configure):
+    playground = configure("custom=https://git.custom.example", True)[2]
+    registered = play(playground, "one_request", host={"key": "custom"})
+    assert registered == {"sent": ["/bob?host=custom"], "addressHidden": True}
+    other = play(playground, "one_request", host={"custom": True})
+    assert other == {"sent": ["/bob?base_url=https%3A%2F%2Fgit.example.org"], "addressHidden": False}

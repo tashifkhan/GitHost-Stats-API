@@ -124,7 +124,7 @@ def _playground_fields() -> str:
     )
     custom_option = custom_field = ""
     if settings.allow_custom_base:
-        custom_option = '<option value="custom">Other address</option>'
+        custom_option = '<option value="custom" data-custom-host>Other address</option>'
         custom_field = (
             '<div class="pg-target" id="pg-bu-wrap" hidden><label for="pg-baseurl">Address</label>'
             '<input id="pg-baseurl" type="text" placeholder="https://git.example.com"/></div>'
