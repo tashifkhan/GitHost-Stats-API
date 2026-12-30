@@ -36,6 +36,28 @@ async def _cached(key: str, ttl: int, producer):
     return payload, False
 
 
+async def gather_primary(primary, *others):
+    """Run everything at once, but let the first call decide.
+
+    Its error wins whatever finishes first, and the rest are cancelled. Once it has
+    found the user, a 404 from another call is an upstream fault, not a missing user.
+    """
+    tasks = [asyncio.ensure_future(call) for call in (primary, *others)]
+    try:
+        results = [await tasks[0]]
+        try:
+            results += await asyncio.gather(*tasks[1:])
+        except UpstreamError as exc:
+            if exc.status_code == 404:
+                raise UpstreamError(502, "Upstream returned an error") from exc
+            raise
+        return results
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class AnalyticsService:
     def __init__(self, client: HostClient, target: Target):
         self.client = client
@@ -178,7 +200,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Summary:
-        user, repos_raw = await asyncio.gather(self.get_user(username), self.get_repos(username))
+        user, repos_raw = await gather_primary(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         stats = mappers.stats_from(facts.get("total_commits") or 0, {})
@@ -191,7 +213,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Badges:
-        user, repos_raw = await asyncio.gather(self.get_user(username), self.get_repos(username))
+        user, repos_raw = await gather_primary(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, _facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         return mappers.derive_badges(

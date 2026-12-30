@@ -268,3 +268,31 @@ def test_repeated_params_use_the_value_the_route_reads(store):
         assert client.get("/alice/profile?host=b").headers["x-cache"] == "HIT"
         # An encoded separator is part of the value, not a second parameter.
         assert client.get("/alice/profile?host=b%26x%3D1").json()["host"] == "b&x=1"
+
+
+@pytest.mark.parametrize("primary, other, status", [(502, 404, 502), (404, 502, 404), (None, 404, 502), (None, 503, 503)])
+def test_the_primary_call_decides_the_error(primary, other, status):
+    from services.analytics import gather_primary
+    from services.client import UpstreamError
+
+    running = set()
+
+    async def call(name, delay, code):
+        running.add(name)
+        try:
+            await asyncio.sleep(delay)
+            if code:
+                raise UpstreamError(code, "failed")
+            return name
+        finally:
+            running.discard(name)
+
+    async def run():
+        # The other call fails first, before the primary has an answer.
+        with pytest.raises(UpstreamError) as error:
+            await gather_primary(call("primary", 0.02, primary), call("other", 0, other), call("slow", 60, None))
+        assert error.value.status_code == status
+        assert running == set()
+        assert await gather_primary(call("a", 0.01, None), call("b", 0, None)) == ["a", "b"]
+
+    asyncio.run(run())
