@@ -87,10 +87,19 @@ class AnalyticsService:
         return [r for r in payload if isinstance(r, dict)]
 
     async def get_native_heatmap(self, username: str) -> list[dict]:
+        async def fetch():
+            try:
+                return await self.client.get_json(f"/api/v1/users/{username}/heatmap")
+            except UpstreamError as exc:
+                if exc.status_code != 404:
+                    raise
+                # Hosts can switch heatmaps off. Only the user lookup may say
+                # that the user is missing.
+                await self.get_user(username)
+                return []
+
         payload, _ = await _cached(
-            _cache_key(self.target.key, "heat", username),
-            settings.heatmap_ttl,
-            lambda: self.client.get_json(f"/api/v1/users/{username}/heatmap"),
+            _cache_key(self.target.key, "heat", username), settings.heatmap_ttl, fetch
         )
         return payload if isinstance(payload, list) else []
 

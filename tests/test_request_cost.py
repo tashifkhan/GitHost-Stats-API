@@ -110,7 +110,11 @@ def test_a_served_file_skips_the_store(store):
 
 
 @pytest.mark.parametrize("handle", ["al.ice", "alex.png", "alex.json", "alex.js"])
-def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
+def test_dotted_handles_are_looked_up_cached_and_limited(store, monkeypatch, handle):
+    from core import rate_limit
+
+    if hasattr(rate_limit, "_enabled"):
+        monkeypatch.setattr(rate_limit, "_enabled", lambda: True)
     served = []
     with TestClient(_app(served)) as client:
         summary = client.get(f"/{handle}")
@@ -120,7 +124,13 @@ def test_dotted_handles_are_looked_up_cached_and_limited(store, handle):
         assert summary.headers["x-cache"] == "MISS"
         assert client.get(f"/{handle}").headers["x-cache"] == "HIT"
         assert client.get(f"/{handle}/profile").headers["x-cache"] == "MISS"
-    assert served == [handle, handle]
+        assert served == [handle, handle]
+
+        async def refused(*args):
+            return [0, 30, 1]
+
+        store.eval = refused
+        assert client.get(f"/{handle}/other").status_code == 429
 
 
 def test_store_calls_per_hit_and_miss(store, monkeypatch):
@@ -296,3 +306,30 @@ def test_the_primary_call_decides_the_error(primary, other, status):
         assert await gather_primary(call("a", 0.01, None), call("b", 0, None)) == ["a", "b"]
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("user_exists", [True, False])
+def test_a_heatmap_404_is_checked_against_the_user(monkeypatch, user_exists):
+    from services import analytics
+    from services.client import UpstreamError
+    from services.registry import Target
+
+    async def no_cache(*args):
+        return None
+
+    monkeypatch.setattr(analytics, "get_json", no_cache)
+    monkeypatch.setattr(analytics, "set_json", no_cache)
+
+    class Client:
+        async def get_json(self, path):
+            if path.endswith("/heatmap") or not user_exists:
+                raise UpstreamError(404, "Not found on this host")
+            return {"login": "alice"}
+
+    service = analytics.AnalyticsService(Client(), Target(key="test", base_url="https://forge.test"))
+    if user_exists:
+        assert asyncio.run(service.get_native_heatmap("alice")) == []
+    else:
+        with pytest.raises(UpstreamError) as error:
+            asyncio.run(service.get_native_heatmap("alice"))
+        assert error.value.status_code == 404
