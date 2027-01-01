@@ -36,6 +36,28 @@ async def _cached(key: str, ttl: int, producer):
     return payload, False
 
 
+async def gather_primary(primary, *others):
+    """Run everything at once, but let the first call decide.
+
+    Its error wins whatever finishes first, and the rest are cancelled. Once it has
+    found the user, a 404 from another call is an upstream fault, not a missing user.
+    """
+    tasks = [asyncio.ensure_future(call) for call in (primary, *others)]
+    try:
+        results = [await tasks[0]]
+        try:
+            results += await asyncio.gather(*tasks[1:])
+        except UpstreamError as exc:
+            if exc.status_code == 404:
+                raise UpstreamError(502, "Upstream returned an error") from exc
+            raise
+        return results
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 class AnalyticsService:
     def __init__(self, client: HostClient, target: Target):
         self.client = client
@@ -65,10 +87,19 @@ class AnalyticsService:
         return [r for r in payload if isinstance(r, dict)]
 
     async def get_native_heatmap(self, username: str) -> list[dict]:
+        async def fetch():
+            try:
+                return await self.client.get_json(f"/api/v1/users/{username}/heatmap")
+            except UpstreamError as exc:
+                if exc.status_code != 404:
+                    raise
+                # Hosts can switch heatmaps off. Only the user lookup may say
+                # that the user is missing.
+                await self.get_user(username)
+                return []
+
         payload, _ = await _cached(
-            _cache_key(self.target.key, "heat", username),
-            settings.heatmap_ttl,
-            lambda: self.client.get_json(f"/api/v1/users/{username}/heatmap"),
+            _cache_key(self.target.key, "heat", username), settings.heatmap_ttl, fetch
         )
         return payload if isinstance(payload, list) else []
 
@@ -84,14 +115,16 @@ class AnalyticsService:
         *,
         deep: bool = False,
         extra_emails: set[str] | None = None,
+        native: bool = True,
     ) -> tuple[Heatmap, dict]:
         """Full-history calendar plus facts needed by other sections.
 
         Decision rule: ``view=all`` serves the synthesized calendar whenever
         manifest data exists (or a deep walk was asked for); everything else
-        comes from the native endpoint.
+        comes from the native endpoint. Pass ``native=False`` when only the
+        facts are needed.
         """
-        native_entries = await self.get_native_heatmap(username)
+        native_entries = await self.get_native_heatmap(username) if native else []
 
         ran_walk = False
         walk_result: dict | None = None
@@ -156,7 +189,6 @@ class AnalyticsService:
         extra_emails: set[str] | None = None,
         exclude: list[str] | None = None,
     ) -> Stats:
-        user = await self.get_user(username)
         repos_raw = await self.get_repos(username)
         repos_model = mappers.repos_from_list(repos_raw)
         languages = await mappers.languages_from_repos(
@@ -165,7 +197,9 @@ class AnalyticsService:
         if exclude:
             lowered = {e.lower() for e in exclude}
             languages = {k: v for k, v in languages.items() if k.lower() not in lowered}
-        calendar, facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
+        _, facts = await self._full_calendar(
+            username, deep=deep, extra_emails=extra_emails, native=False
+        )
         return mappers.stats_from(facts.get("total_commits") or 0, languages)
 
     async def get_summary(
@@ -175,8 +209,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Summary:
-        user = await self.get_user(username)
-        repos_raw = await self.get_repos(username)
+        user, repos_raw = await gather_primary(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         stats = mappers.stats_from(facts.get("total_commits") or 0, {})
@@ -189,8 +222,7 @@ class AnalyticsService:
         deep: bool = False,
         extra_emails: set[str] | None = None,
     ) -> Badges:
-        user = await self.get_user(username)
-        repos_raw = await self.get_repos(username)
+        user, repos_raw = await gather_primary(self.get_user(username), self.get_repos(username))
         repos_model = mappers.repos_from_list(repos_raw)
         calendar, _facts = await self._full_calendar(username, deep=deep, extra_emails=extra_emails)
         return mappers.derive_badges(

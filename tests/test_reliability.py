@@ -120,7 +120,7 @@ async def test_rate_limit_fails_open_when_store_stalls(monkeypatch):
     monkeypatch.setattr(cache, "OPERATION_TIMEOUT", 0.02)
     monkeypatch.setattr(cache, "get_redis", lambda: _Stalled())
     started = time.monotonic()
-    result = await rate_limit.check_rate_limit("ip:x", 1, 60, "ip")
+    result = await rate_limit.check_rate_limits([("ip:x", 1, "ip")], 60)
     assert result.allowed
     assert time.monotonic() - started < 0.5
 
@@ -131,9 +131,9 @@ async def test_rate_limit_fails_open_on_error_and_without_store(monkeypatch):
             raise ConnectionError("down")
 
     monkeypatch.setattr(cache, "get_redis", lambda: Broken())
-    assert (await rate_limit.check_rate_limit("ip:x", 1, 60, "ip")).allowed
+    assert (await rate_limit.check_rate_limits([("ip:x", 1, "ip")], 60)).allowed
     monkeypatch.setattr(cache, "get_redis", lambda: None)
-    assert (await rate_limit.check_rate_limit("ip:x", 1, 60, "ip")).allowed
+    assert (await rate_limit.check_rate_limits([("ip:x", 1, "ip")], 60)).allowed
 
 
 async def test_rate_limit_uses_one_eval_and_maps_reply(monkeypatch):
@@ -148,10 +148,10 @@ async def test_rate_limit_uses_one_eval_and_maps_reply(monkeypatch):
             return self.reply
 
     monkeypatch.setattr(cache, "get_redis", lambda: Store([0, 7, 0]))
-    denied = await rate_limit.check_rate_limit("ip:x", 1, 60, "ip")
+    denied = await rate_limit.check_rate_limits([("ip:x", 1, "ip")], 60)
     assert (denied.allowed, denied.retry_after, denied.limited_by) == (False, 7, "ip")
 
-    monkeypatch.setattr(cache, "get_redis", lambda: Store(["1", "42", "3"]))
-    allowed = await rate_limit.check_rate_limit("ip:x", 5, 60, "ip")
-    assert (allowed.allowed, allowed.remaining) == (True, 3)
+    monkeypatch.setattr(cache, "get_redis", lambda: Store(["1", "0", "0"]))
+    allowed = await rate_limit.check_rate_limits([("ip:x", 5, "ip")], 60)
+    assert (allowed.allowed, allowed.limited_by) == (True, None)
     assert calls == [(3, ("backoff:ip:x", "rl:ip:x", "violations:ip:x"))] * 2
